@@ -254,6 +254,8 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
+    // SAFETY: the image is mapped and no title thread runs yet.
+    unsafe { crate::max_step::install(image.base()) };
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());

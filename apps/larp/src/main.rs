@@ -9,6 +9,7 @@ mod copyback;
 mod heap_events;
 mod hooks;
 mod inspect;
+mod max_step;
 mod mips;
 mod mods;
 mod pieces;

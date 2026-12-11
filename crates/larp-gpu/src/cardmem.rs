@@ -459,7 +459,7 @@ fn guard_setting() -> Option<Option<u64>> {
         let mb = std::env::var("LARP_VRAM_GUARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&mb| mb > 0);
         match mb {
             Some(mb) => tracing::info!("VRAM guard: on, threshold {mb} MB (LARP_VRAM_GUARD_MB)"),
-            None => tracing::info!("VRAM guard: on, threshold 78% of the card's budget (LARP_VRAM_GUARD_MB to name one)"),
+            None => tracing::info!("VRAM guard: on, threshold 78% of the system's budget for the card (LARP_VRAM_GUARD_MB to name one)"),
         }
         Some(mb.map(|mb| mb << 20))
     })
@@ -469,8 +469,10 @@ fn guard_setting() -> Option<Option<u64>> {
 /// 256 MB, so it acts before the layer's own bound. `None`: off.
 pub(crate) fn guard_threshold(f: &Figures) -> Option<u64> {
     let named = guard_setting()?;
-    let soft = named.unwrap_or(f.budget / 100 * 78);
-    Some(soft.min(f.target().saturating_sub(256 << 20)))
+    // The default follows the system's own budget, not a lower one named
+    // at launch (`--card-budget`): that one already lowers the target.
+    let soft = named.unwrap_or(f.system / 100 * 78);
+    Some(soft.min(f.target().saturating_sub(256 << 20)).max(f.target() / 2))
 }
 
 struct Guard {

@@ -49,4 +49,4 @@ jobs:
           short="${GITHUB_SHA::7}"
           gzip -9 -k dist/vodka.exe
           gh release create "vodka-guard-$short" --repo "$GITHUB_REPOSITORY" --prerelease --target "$GITHUB_SHA" \
-            --title "VODKA + VRAM guard $short" --notes "vodka.exe (VODKA v0.5.5) with the VRAM guard." dist/vodka.exe.gz
+            --title "VODKA + VRAM guard + 100% speed $short" --notes "vodka.exe (VODKA v0.5.5) with the VRAM guard and full game speed down to 10 fps." dist/vodka.exe.gz

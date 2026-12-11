@@ -1,9 +1,11 @@
 # Builds vodka.exe (VODKA + the VRAM guard of Melsinus's fork) as VODKA's
 # release does (release profile, x86-64-v3) and publishes it as a pre-release.
-name: Build victory.exe
+name: Build vodka.exe
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
 
 permissions:
   contents: write

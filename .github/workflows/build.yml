@@ -1,0 +1,50 @@
+# Builds vodka.exe (VODKA + the VRAM guard of Melsinus's fork) as VODKA's
+# release does (release profile, x86-64-v3) and publishes it as a pre-release.
+name: Build victory.exe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - name: Toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+        run: cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+      - name: Collect
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\vodka.exe out\vodka.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-guard
+          path: out/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          short="${GITHUB_SHA::7}"
+          gzip -9 -k dist/vodka.exe
+          gh release create "vodka-guard-$short" --repo "$GITHUB_REPOSITORY" --prerelease --target "$GITHUB_SHA" \
+            --title "VODKA + VRAM guard $short" --notes "vodka.exe (VODKA v0.5.4) with the VRAM guard." dist/vodka.exe.gz

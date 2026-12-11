@@ -180,6 +180,9 @@ fn refresh_look(l: &mut Look) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
+    if let Some(f) = l.figures {
+        guard_step(&f);
+    }
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -215,7 +218,7 @@ const MOST_TEXTURE_DROP: u32 = 2;
 /// The levels below the title's choice; read at every band the title
 /// chooses.
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    (TEXTURE_DROP.load(Relaxed) as u32).max(GUARD_DROP.load(Relaxed) as u32)
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -226,7 +229,10 @@ pub fn texture_drop_placed() {
 /// The texture detail's line for the menu: empty when it takes effect.
 pub fn texture_drop_status() -> String {
     if TEXTURE_DROP_PLACED.load(Relaxed) {
-        String::new()
+        match GUARD_DROP.load(Relaxed) {
+            0 => String::new(),
+            n => format!("VRAM guard: {n} level(s) down for now, back when the card has room"),
+        }
     } else {
         "not in effect: the title's band choice is not the layer's on this build".to_owned()
     }
@@ -347,7 +353,11 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Kept textures the VRAM guard dropped (unused past its threshold), and
+/// their bytes.
+pub(crate) const GUARD_DROPPED: usize = 9;
+pub(crate) const GUARD_DROPPED_BYTES: usize = 10;
+const COUNTS: usize = 11;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -388,7 +398,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB{}",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -403,7 +413,130 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
+        guard_line(&f, c[GUARD_DROPPED], c[GUARD_DROPPED_BYTES]),
     )
+}
+
+// ---------------------------------------------------------------------------
+// The VRAM guard (Melsinus fork): acts before the use reaches the target.
+//
+// Past a threshold (by default 78% of the budget, about 5 GB on an 8 GB card
+// whose budget is 6.4 GB; `LARP_VRAM_GUARD_MB=<n>` names it, `LARP_VRAM_GUARD=0`
+// turns the guard off):
+// - the kept mip textures nobody has shown for [`GUARD_IDLE`] leave, oldest
+//   first (`crate::mips` `Store::trim`);
+// - held past it for [`GUARD_OVER_FOR`], the streamed textures are asked one
+//   level coarser (at most [`MOST_TEXTURE_DROP`]), through the same path as
+//   the player's texture detail: the title drops the levels by its own jobs,
+//   least needed first. One step every [`GUARD_STEP_EVERY`] at most;
+// - once the use has stayed [`GUARD_HYSTERESIS`] under the threshold for
+//   [`GUARD_UNDER_FOR`], one level comes back. The player's own texture
+//   detail is a floor: the guard only ever asks for coarser.
+// ---------------------------------------------------------------------------
+
+/// How long a kept texture is unused before the guard may drop it.
+pub(crate) const GUARD_IDLE: Duration = Duration::from_secs(30);
+const GUARD_OVER_FOR: Duration = Duration::from_secs(3);
+const GUARD_STEP_EVERY: Duration = Duration::from_secs(20);
+const GUARD_UNDER_FOR: Duration = Duration::from_secs(90);
+const GUARD_HYSTERESIS: u64 = 768 << 20;
+
+/// The levels the guard asks below the title's choice, on top of nothing:
+/// [`texture_drop`] is the larger of it and the player's.
+static GUARD_DROP: AtomicU64 = AtomicU64::new(0);
+
+/// `None`: the guard is off. `Some(None)`: the default threshold;
+/// `Some(Some(bytes))`: the one named.
+fn guard_setting() -> Option<Option<u64>> {
+    static SET: std::sync::OnceLock<Option<Option<u64>>> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let off = std::env::var("LARP_VRAM_GUARD")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if off {
+            tracing::info!("VRAM guard: off (LARP_VRAM_GUARD)");
+            return None;
+        }
+        let mb = std::env::var("LARP_VRAM_GUARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&mb| mb > 0);
+        match mb {
+            Some(mb) => tracing::info!("VRAM guard: on, threshold {mb} MB (LARP_VRAM_GUARD_MB)"),
+            None => tracing::info!("VRAM guard: on, threshold 78% of the card's budget (LARP_VRAM_GUARD_MB to name one)"),
+        }
+        Some(mb.map(|mb| mb << 20))
+    })
+}
+
+/// The guard's threshold for these figures: never past the target less
+/// 256 MB, so it acts before the layer's own bound. `None`: off.
+pub(crate) fn guard_threshold(f: &Figures) -> Option<u64> {
+    let named = guard_setting()?;
+    let soft = named.unwrap_or(f.budget / 100 * 78);
+    Some(soft.min(f.target().saturating_sub(256 << 20)))
+}
+
+struct Guard {
+    over_since: Option<Instant>,
+    under_since: Option<Instant>,
+    last_step: Option<Instant>,
+}
+
+static GUARD: Mutex<Guard> = Mutex::new(Guard { over_since: None, under_since: None, last_step: None });
+
+/// Once a frame, with the frame's figures: the texture-level part of the
+/// guard (module section above).
+fn guard_step(f: &Figures) {
+    let Some(soft) = guard_threshold(f) else { return };
+    let mut g = GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    let stepped_long_ago = |g: &Guard, every: Duration| g.last_step.is_none_or(|t| now.duration_since(t) >= every);
+    let level = GUARD_DROP.load(Relaxed) as u32;
+    if f.used > soft {
+        g.under_since = None;
+        let since = *g.over_since.get_or_insert(now);
+        if level < MOST_TEXTURE_DROP && now.duration_since(since) >= GUARD_OVER_FOR && stepped_long_ago(&*g, GUARD_STEP_EVERY) {
+            GUARD_DROP.store(u64::from(level + 1), Relaxed);
+            g.last_step = Some(now);
+            g.over_since = Some(now);
+            tracing::info!(
+                "VRAM guard: {} MB in use past the threshold of {} MB (budget {} MB): streamed textures {} level(s) below \
+                 the title's choice for now",
+                f.used >> 20,
+                soft >> 20,
+                f.budget >> 20,
+                level + 1
+            );
+        }
+    } else if f.used + GUARD_HYSTERESIS < soft {
+        g.over_since = None;
+        let since = *g.under_since.get_or_insert(now);
+        if level > 0 && now.duration_since(since) >= GUARD_UNDER_FOR && stepped_long_ago(&*g, GUARD_STEP_EVERY) {
+            GUARD_DROP.store(u64::from(level - 1), Relaxed);
+            g.last_step = Some(now);
+            g.under_since = Some(now);
+            tracing::info!(
+                "VRAM guard: {} MB in use, room again under the threshold of {} MB: streamed textures {} level(s) below \
+                 the title's choice",
+                f.used >> 20,
+                soft >> 20,
+                level - 1
+            );
+        }
+    } else {
+        g.over_since = None;
+        g.under_since = None;
+    }
+}
+
+fn guard_line(f: &Figures, dropped: u64, bytes: u64) -> String {
+    match guard_threshold(f) {
+        None => "; VRAM guard off".to_owned(),
+        Some(soft) => format!(
+            "; VRAM guard: threshold {} MB, textures {} level(s) down by it, {} kept textures unused 30 s dropped ({} MB)",
+            soft >> 20,
+            GUARD_DROP.load(Relaxed),
+            dropped,
+            bytes >> 20
+        ),
+    }
 }
 
 #[cfg(test)]

@@ -1680,6 +1680,10 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// When it was last let go (kept): the VRAM guard drops kept textures
+    /// unused for [`crate::cardmem::GUARD_IDLE`] when the card's use is past
+    /// the guard's threshold.
+    kept_at: Option<std::time::Instant>,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -1749,7 +1753,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, kept_at: None, hashes });
         true
     }
 
@@ -1768,6 +1772,7 @@ impl Store {
         };
         self.tick += 1;
         (s.since, s.bytes) = (self.tick, bytes);
+        s.kept_at = Some(std::time::Instant::now());
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -1800,6 +1805,17 @@ impl Store {
         };
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
+        // The VRAM guard: past its threshold, the textures nobody has shown
+        // for GUARD_IDLE leave, oldest first, before the use nears the target.
+        if let Some(soft) = crate::cardmem::guard_threshold(&f) {
+            if f.used > soft {
+                while self.oldest_idle_for(crate::cardmem::GUARD_IDLE) {
+                    let Some(bytes) = self.drop_oldest(frame) else { break };
+                    crate::cardmem::add(crate::cardmem::GUARD_DROPPED, 1);
+                    crate::cardmem::add(crate::cardmem::GUARD_DROPPED_BYTES, bytes);
+                }
+            }
+        }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
@@ -1819,6 +1835,13 @@ impl Store {
                 break;
             }
         }
+    }
+
+    /// Whether the least recently kept texture has been kept (unused) for
+    /// `idle` or longer.
+    fn oldest_idle_for(&self, idle: std::time::Duration) -> bool {
+        let Some((_, name)) = self.kept.first_key_value() else { return false };
+        self.by_name.get(name).and_then(|s| s.kept_at).is_some_and(|at| at.elapsed() >= idle)
     }
 
     /// The least recently kept texture leaves the store (counted): its
